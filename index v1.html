@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Gastric Ultrasound Trainer — Antrum Classifier</title>
+
+  <!-- Tailwind (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- TensorFlow.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+
+  <style>
+    /* iOS safe-area padding */
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+    .safe-top { padding-top: env(safe-area-inset-top); }
+    /* Reduce accidental zoom on input focus */
+    input, button { font-size: 16px; }
+  </style>
+</head>
+
+<body class="bg-slate-950 text-slate-50 min-h-screen safe-top safe-bottom">
+  <div class="max-w-md mx-auto px-4 py-4">
+    <!-- Header -->
+    <header class="flex items-start justify-between gap-3 mb-4">
+      <div>
+        <h1 class="text-lg font-semibold tracking-tight">Gastric US Trainer</h1>
+        <p class="text-xs text-slate-300 mt-1">
+          Educational-only. On-device inference. No uploads.
+        </p>
+      </div>
+      <div class="text-right">
+        <span id="modelStatus" class="inline-flex items-center gap-2 text-xs px-2 py-1 rounded-lg bg-slate-800/60 border border-slate-700">
+          <span id="statusDot" class="inline-block w-2 h-2 rounded-full bg-yellow-400"></span>
+          <span id="statusText">Loading model…</span>
+        </span>
+      </div>
+    </header>
+
+    <!-- Video + Overlay -->
+    <section class="relative rounded-2xl overflow-hidden border border-slate-800 bg-slate-900 shadow">
+      <video id="video" class="w-full aspect-[3/4] object-cover" autoplay playsinline muted></video>
+
+      <!-- Overlay canvas (for guides) -->
+      <canvas id="overlay" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
+
+      <!-- HUD -->
+      <div class="absolute top-3 left-3 right-3 flex items-center justify-between gap-2">
+        <span class="text-[11px] px-2 py-1 rounded-lg bg-black/40 backdrop-blur border border-white/10">
+          Tip: point at the ultrasound screen, minimize glare.
+        </span>
+        <button id="toggleOverlay"
+          class="text-[11px] px-2 py-1 rounded-lg bg-black/40 backdrop-blur border border-white/10 active:scale-[0.98]">
+          Overlay: ON
+        </button>
+      </div>
+
+      <!-- Capture flash -->
+      <div id="flash" class="absolute inset-0 bg-white/20 opacity-0 pointer-events-none"></div>
+    </section>
+
+    <!-- Controls -->
+    <section class="mt-4 grid grid-cols-2 gap-3">
+      <button id="captureBtn"
+        class="rounded-2xl py-3 font-semibold bg-emerald-500 text-slate-950 active:scale-[0.98] shadow">
+        Capture & Analyze
+      </button>
+
+      <button id="switchCamBtn"
+        class="rounded-2xl py-3 font-semibold bg-slate-800 border border-slate-700 active:scale-[0.98]">
+        Switch Camera
+      </button>
+
+      <button id="torchBtn"
+        class="rounded-2xl py-3 font-semibold bg-slate-800 border border-slate-700 active:scale-[0.98] col-span-2">
+        Torch: OFF (if supported)
+      </button>
+    </section>
+
+    <!-- Result -->
+    <section class="mt-4 rounded-2xl border border-slate-800 bg-slate-900 p-4">
+      <div class="flex items-center justify-between gap-3">
+        <div>
+          <p class="text-xs text-slate-300">Result</p>
+          <h2 id="resultLabel" class="text-xl font-semibold mt-1">—</h2>
+        </div>
+        <div class="text-right">
+          <p class="text-xs text-slate-300">Confidence</p>
+          <p id="resultConf" class="text-xl font-semibold mt-1">—</p>
+        </div>
+      </div>
+
+      <div class="mt-3">
+        <div class="h-2 rounded-full bg-slate-800 overflow-hidden">
+          <div id="confBar" class="h-2 w-0 bg-emerald-400"></div>
+        </div>
+      </div>
+
+      <div class="mt-4">
+        <p class="text-xs text-slate-300 mb-2">Teaching cues</p>
+        <ul id="teachingCues" class="text-sm text-slate-100 space-y-1 list-disc list-inside">
+          <li>Capture an image with the antrum centered.</li>
+          <li>Reduce glare and reflections on the ultrasound screen.</li>
+          <li>Prefer a still moment (pause if needed).</li>
+        </ul>
+      </div>
+
+      <div class="mt-4 pt-3 border-t border-slate-800">
+        <details class="text-xs text-slate-300">
+          <summary class="cursor-pointer select-none">What this does / doesn’t do</summary>
+          <div class="mt-2 space-y-2">
+            <p>✅ Classifies antrum appearance into Empty / Clear fluid / Solid-thick (training only).</p>
+            <p>❌ Not a medical device. Do not use for clinical decisions. No images are stored or uploaded.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- Debug / Snapshot -->
+    <section class="mt-4 rounded-2xl border border-slate-800 bg-slate-900 p-4">
+      <div class="flex items-center justify-between">
+        <p class="text-xs text-slate-300">Last captured frame (cropped ROI)</p>
+        <button id="clearSnap" class="text-xs px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 active:scale-[0.98]">
+          Clear
+        </button>
+      </div>
+      <canvas id="snapshot" class="mt-3 w-full rounded-xl border border-slate-800 bg-black"></canvas>
+    </section>
+
+    <footer class="mt-6 text-[11px] text-slate-400 leading-relaxed">
+      Built for bedside training. Keep phone stable. Consider turning room lights down to reduce screen glare.
+    </footer>
+  </div>
+
+<script>
+(() => {
+  // ---------------------------
+  // Configuration
+  // ---------------------------
+  // Your TFJS model should output a 3-element softmax: [empty, fluid, solid]
+  const MODEL_URL = "./model/model.json";
+
+  // Model input size: update if your model expects a different size
+  const MODEL_INPUT_SIZE = 224; // common for MobileNet transfer learning
+
+  // Confidence threshold (below -> "Uncertain")
+  const MIN_CONF = 0.60;
+
+  // UI elements
+  const video = document.getElementById("video");
+  const overlay = document.getElementById("overlay");
+  const snapshot = document.getElementById("snapshot");
+  const captureBtn = document.getElementById("captureBtn");
+  const switchCamBtn = document.getElementById("switchCamBtn");
+  const torchBtn = document.getElementById("torchBtn");
+  const toggleOverlayBtn = document.getElementById("toggleOverlay");
+  const clearSnapBtn = document.getElementById("clearSnap");
+
+  const resultLabel = document.getElementById("resultLabel");
+  const resultConf = document.getElementById("resultConf");
+  const confBar = document.getElementById("confBar");
+  const teachingCues = document.getElementById("teachingCues");
+
+  const modelStatus = document.getElementById("modelStatus");
+  const statusText = document.getElementById("statusText");
+  const statusDot = document.getElementById("statusDot");
+  const flash = document.getElementById("flash");
+
+  // State
+  let stream = null;
+  let usingRearCam = true;
+  let overlayOn = true;
+  let torchOn = false;
+  let model = null;
+  let modelReady = false;
+  let mockMode = false; // fallback when model can't load
+  let lastVideoSettings = null;
+
+  // Offscreen canvases for processing
+  const workCanvas = document.createElement("canvas");
+  const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+
+  // Snapshot canvas ctx
+  const snapCtx = snapshot.getContext("2d");
+
+  // ---------------------------
+  // Helpers
+  // ---------------------------
+  function setStatus(state, text) {
+    statusText.textContent = text;
+    if (state === "ok") statusDot.className = "inline-block w-2 h-2 rounded-full bg-emerald-400";
+    if (state === "warn") statusDot.className = "inline-block w-2 h-2 rounded-full bg-yellow-400";
+    if (state === "bad") statusDot.className = "inline-block w-2 h-2 rounded-full bg-red-400";
+  }
+
+  function setResult(label, conf, cues = []) {
+    resultLabel.textContent = label;
+    if (conf == null) {
+      resultConf.textContent = "—";
+      confBar.style.width = "0%";
+      return;
+    }
+    const pct = Math.round(conf * 100);
+    resultConf.textContent = `${pct}%`;
+    confBar.style.width = `${pct}%`;
+
+    // color confidence bar
+    confBar.className = "h-2 " + (conf >= 0.8 ? "bg-emerald-400" : conf >= 0.6 ? "bg-yellow-400" : "bg-red-400");
+
+    // teaching cues
+    teachingCues.innerHTML = "";
+    const fallback = [
+      "Ensure the antrum is centered and not obscured by rib shadow.",
+      "Freeze the image briefly for a sharp capture.",
+      "Adjust depth/gain on the ultrasound if the antrum borders are unclear."
+    ];
+    (cues.length ? cues : fallback).forEach(t => {
+      const li = document.createElement("li");
+      li.textContent = t;
+      teachingCues.appendChild(li);
+    });
+  }
+
+  function flashCapture() {
+    flash.style.transition = "none";
+    flash.style.opacity = "1";
+    requestAnimationFrame(() => {
+      flash.style.transition = "opacity 250ms ease";
+      flash.style.opacity = "0";
+    });
+  }
+
+  function fitCanvasToElement(canvas, element) {
+    const rect = element.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(rect.width * dpr);
+    canvas.height = Math.floor(rect.height * dpr);
+  }
+
+  // Draw a simple ROI guide overlay:
+  // - central rounded rectangle where we crop
+  // - small crosshair
+  function drawOverlay() {
+    fitCanvasToElement(overlay, video);
+    const ctx = overlay.getContext("2d");
+    const w = overlay.width;
+    const h = overlay.height;
+
+    ctx.clearRect(0, 0, w, h);
+
+    if (!overlayOn) return;
+
+    // Dim outside ROI
+    const roi = getROIRect(w, h);
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.fillRect(0, 0, w, h);
+
+    // Cut-out ROI
+    ctx.globalCompositeOperation = "destination-out";
+    roundRect(ctx, roi.x, roi.y, roi.w, roi.h, Math.min(roi.w, roi.h) * 0.06);
+    ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+
+    // ROI border
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.lineWidth = Math.max(2, Math.round(w * 0.004));
+    roundRect(ctx, roi.x, roi.y, roi.w, roi.h, Math.min(roi.w, roi.h) * 0.06);
+    ctx.stroke();
+
+    // Crosshair
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = Math.max(1, Math.round(w * 0.002));
+    const cx = roi.x + roi.w / 2;
+    const cy = roi.y + roi.h / 2;
+    ctx.beginPath();
+    ctx.moveTo(cx - roi.w * 0.06, cy);
+    ctx.lineTo(cx + roi.w * 0.06, cy);
+    ctx.moveTo(cx, cy - roi.h * 0.06);
+    ctx.lineTo(cx, cy + roi.h * 0.06);
+    ctx.stroke();
+
+    // Small label
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    ctx.font = `${Math.round(w * 0.03)}px system-ui, -apple-system, Segoe UI, Roboto, sans-serif`;
+    ctx.fillText("Center antrum here", roi.x + roi.w * 0.04, roi.y - roi.h * 0.04);
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  // ROI based on overlay canvas size (which matches the displayed video)
+  function getROIRect(w, h) {
+    // 70% width, 55% height, centered (tuned for "phone camera pointed at screen")
+    const roiW = w * 0.78;
+    const roiH = h * 0.55;
+    return {
+      x: (w - roiW) / 2,
+      y: (h - roiH) / 2,
+      w: roiW,
+      h: roiH
+    };
+  }
+
+  // ---------------------------
+  // Camera handling
+  // ---------------------------
+  async function startCamera() {
+    stopCamera();
+
+    setResult("—", null);
+    setStatus("warn", "Starting camera…");
+
+    const constraints = {
+      audio: false,
+      video: {
+        facingMode: usingRearCam ? { ideal: "environment" } : { ideal: "user" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      }
+    };
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      video.srcObject = stream;
+
+      const track = stream.getVideoTracks()[0];
+      lastVideoSettings = track.getSettings?.() || null;
+
+      // Torch availability check
+      const caps = track.getCapabilities?.();
+      const torchSupported = !!(caps && "torch" in caps);
+      torchBtn.disabled = !torchSupported;
+      torchBtn.classList.toggle("opacity-50", !torchSupported);
+      torchBtn.classList.toggle("cursor-not-allowed", !torchSupported);
+      torchBtn.textContent = torchSupported ? `Torch: ${torchOn ? "ON" : "OFF"}` : "Torch: Not supported";
+
+      // Wait until video metadata is ready
+      await new Promise(res => {
+        if (video.readyState >= 2) return res();
+        video.onloadedmetadata = () => res();
+      });
+
+      // Resize snapshot canvas to a reasonable size
+      snapshot.width = 720;
+      snapshot.height = 540;
+      snapCtx.clearRect(0, 0, snapshot.width, snapshot.height);
+
+      setStatus(modelReady ? "ok" : "warn", modelReady ? "Model ready" : "Model not loaded (mock mode)");
+      drawOverlay();
+
+    } catch (err) {
+      console.error(err);
+      setStatus("bad", "Camera blocked");
+      setResult("Camera permission needed", null, [
+        "Enable camera permission for this site in iOS Settings > Safari > Camera.",
+        "Reload the page after granting permission."
+      ]);
+    }
+  }
+
+  function stopCamera() {
+    if (!stream) return;
+    for (const tr of stream.getTracks()) tr.stop();
+    stream = null;
+  }
+
+  async function switchCamera() {
+    usingRearCam = !usingRearCam;
+    torchOn = false;
+    await startCamera();
+  }
+
+  async function toggleTorch() {
+    if (!stream) return;
+    const track = stream.getVideoTracks()[0];
+    const caps = track.getCapabilities?.();
+    if (!caps || !("torch" in caps)) return;
+
+    torchOn = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+      torchBtn.textContent = `Torch: ${torchOn ? "ON" : "OFF"}`;
+    } catch (e) {
+      console.warn("Torch apply failed:", e);
+      torchOn = false;
+      torchBtn.textContent = "Torch: Not supported";
+    }
+  }
+
+  // ---------------------------
+  // Model loading & inference
+  // ---------------------------
+  async function loadModel() {
+    setStatus("warn", "Loading model…");
+    try {
+      // Warm up tfjs a bit
+      await tf.ready();
+
+      // Attempt to load model from local repo
+      model = await tf.loadLayersModel(MODEL_URL);
+      modelReady = true;
+      mockMode = false;
+
+      // Quick warm-up
+      const dummy = tf.zeros([1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3]);
+      model.predict(dummy).dispose();
+      dummy.dispose();
+
+      setStatus("ok", "Model ready");
+    } catch (err) {
+      console.warn("Model load failed; using mock mode.", err);
+      modelReady = false;
+      mockMode = true;
+      setStatus("warn", "No model found (mock mode)");
+    }
+  }
+
+  function preprocessToTensor(imageData) {
+    // imageData: ImageData of ROI
+    // returns [1, SIZE, SIZE, 3] float tensor normalized 0..1
+    return tf.tidy(() => {
+      const { width, height, data } = imageData;
+      const img = tf.tensor3d(data, [height, width, 4], "int32");
+      const rgb = img.slice([0,0,0], [height, width, 3]);
+      const resized = tf.image.resizeBilinear(rgb, [MODEL_INPUT_SIZE, MODEL_INPUT_SIZE], true);
+      const normalized = resized.toFloat().div(255.0);
+      const batched = normalized.expandDims(0);
+      return batched;
+    });
+  }
+
+  function argmax(arr) {
+    let m = -Infinity, idx = -1;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] > m) { m = arr[i]; idx = i; }
+    }
+    return idx;
+  }
+
+  function labelFromIndex(i) {
+    // Match your training order exactly!
+    // [Empty, Clear fluid, Solid/thick]
+    if (i === 0) return "EMPTY";
+    if (i === 1) return "CLEAR FLUID";
+    if (i === 2) return "SOLID / THICK";
+    return "UNCERTAIN";
+  }
+
+  function cuesFor(label) {
+    if (label === "EMPTY") return [
+      "Look for a collapsed antrum with a 'target/bull’s-eye' appearance.",
+      "Liver provides an acoustic window; ensure you’re not on bowel gas.",
+      "If uncertain, re-scan in right lateral decubitus (training concept)."
+    ];
+    if (label === "CLEAR FLUID") return [
+      "Expect a distended antrum with predominantly anechoic (dark) content.",
+      "Posterior wall should be visible; adjust gain if borders are washed out.",
+      "Avoid foreshortening by keeping antrum centered between liver and pancreas."
+    ];
+    if (label === "SOLID / THICK") return [
+      "Look for heterogeneous 'frosted glass' / echogenic content and particulate echoes.",
+      "Check that you are imaging the antrum (not colon) — confirm landmarks.",
+      "If image is noisy, freeze and capture at a stable moment."
+    ];
+    return [
+      "Low confidence: improve window (less glare, adjust depth/gain).",
+      "Center the antrum in the ROI box and try again."
+    ];
+  }
+
+  async function analyzeCapture() {
+    if (!stream) return;
+
+    flashCapture();
+    setResult("Analyzing…", null);
+
+    // Create a working canvas from the video frame at display-ish resolution
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+
+    // If video metadata not ready, bail
+    if (!vw || !vh) {
+      setResult("Camera not ready", null, ["Wait a second for the camera feed to stabilize and try again."]);
+      return;
+    }
+
+    // Draw full frame into workCanvas
+    workCanvas.width = vw;
+    workCanvas.height = vh;
+    workCtx.drawImage(video, 0, 0, vw, vh);
+
+    // Crop a central ROI similar to the on-screen guide, but in *video pixel* coordinates.
+    // We map overlay ROI proportions to video frame:
+    const roi = {
+      x: Math.round(vw * 0.11),
+      y: Math.round(vh * 0.23),
+      w: Math.round(vw * 0.78),
+      h: Math.round(vh * 0.55),
+    };
+
+    const roiImageData = workCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+
+    // Render ROI to snapshot canvas (for user feedback)
+    // Keep aspect ratio; letterbox into snapshot canvas
+    const sw = snapshot.width, sh = snapshot.height;
+    snapCtx.clearRect(0, 0, sw, sh);
+    const scale = Math.min(sw / roi.w, sh / roi.h);
+    const dw = roi.w * scale;
+    const dh = roi.h * scale;
+    const dx = (sw - dw) / 2;
+    const dy = (sh - dh) / 2;
+
+    // Put ROI into an intermediate canvas to draw scaled
+    const tmp = document.createElement("canvas");
+    tmp.width = roi.w;
+    tmp.height = roi.h;
+    tmp.getContext("2d").putImageData(roiImageData, 0, 0);
+    snapCtx.drawImage(tmp, dx, dy, dw, dh);
+
+    // Inference
+    if (mockMode || !modelReady || !model) {
+      // Mock: deterministic-ish based on simple luminance statistic (just to test UI)
+      const score = quickLumaScore(roiImageData); // 0..1
+      let idx = 0; // empty
+      if (score < 0.35) idx = 1; // fluid (darker)
+      if (score > 0.62) idx = 2; // solid (brighter/echogenic)
+      const conf = 0.55 + Math.abs(score - 0.5); // ~0.55..1.05 clamp
+      const confClamped = Math.min(0.85, Math.max(0.55, conf));
+
+      const label = confClamped < MIN_CONF ? "UNCERTAIN" : labelFromIndex(idx);
+      setResult(label, confClamped, cuesFor(label));
+      return;
+    }
+
+    try {
+      const input = preprocessToTensor(roiImageData);
+      const pred = model.predict(input);
+      const probs = await pred.data();
+      input.dispose();
+      pred.dispose();
+
+      const idx = argmax(probs);
+      const conf = probs[idx];
+
+      const label = conf < MIN_CONF ? "UNCERTAIN" : labelFromIndex(idx);
+      setResult(label, conf, cuesFor(label));
+
+    } catch (err) {
+      console.error(err);
+      setStatus("warn", "Inference error");
+      setResult("Error analyzing", null, [
+        "The model might not match expected input/output shape.",
+        "Ensure your model outputs 3 probabilities: [empty, fluid, solid]."
+      ]);
+    }
+  }
+
+  function quickLumaScore(imageData) {
+    // Rough average luminance 0..1 (fast, just for mock mode)
+    const d = imageData.data;
+    let sum = 0;
+    const step = 16; // sample every 4 pixels (RGBA)
+    for (let i = 0; i < d.length; i += 4 * step) {
+      const r = d[i], g = d[i+1], b = d[i+2];
+      // Rec. 709 luma
+      sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    const n = d.length / (4 * step);
+    return (sum / n) / 255;
+  }
+
+  // ---------------------------
+  // Events
+  // ---------------------------
+  captureBtn.addEventListener("click", analyzeCapture);
+  switchCamBtn.addEventListener("click", switchCamera);
+  torchBtn.addEventListener("click", toggleTorch);
+
+  toggleOverlayBtn.addEventListener("click", () => {
+    overlayOn = !overlayOn;
+    toggleOverlayBtn.textContent = `Overlay: ${overlayOn ? "ON" : "OFF"}`;
+    drawOverlay();
+  });
+
+  clearSnapBtn.addEventListener("click", () => {
+    snapCtx.clearRect(0, 0, snapshot.width, snapshot.height);
+  });
+
+  window.addEventListener("resize", () => drawOverlay());
+
+  // ---------------------------
+  // Boot
+  // ---------------------------
+  (async function init() {
+    // Attempt model load in parallel with camera
+    await loadModel();
+    await startCamera();
+
+    // Update status after camera start too
+    setStatus(modelReady ? "ok" : "warn", modelReady ? "Model ready" : "Model not loaded (mock mode)");
+
+    // Periodically redraw overlay (handles iOS layout shifts)
+    setInterval(drawOverlay, 1000);
+  })();
+})();
+</script>
+</body>
+</html>
